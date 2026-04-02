@@ -1,0 +1,414 @@
+clear; clc; close all;
+
+set(0, 'DefaultFigureColor', 'white');
+set(0, 'DefaultAxesColor',   'white');
+set(0, 'DefaultAxesXColor',  'black');
+set(0, 'DefaultAxesYColor',  'black');
+set(0, 'DefaultTextColor',   'black');
+set(0, 'DefaultAxesFontSize', 11);
+
+V_inf     = 150.0;
+T_inf     = 263.15;
+p_inf     = 69682;
+alpha_aoa = 4.0 * pi/180;
+R         = 0.10;
+c_wing    = 3.5;
+LWC       = 0.5e-3;
+d_drop    = 30e-6;
+RH        = 1.0;
+t_exp     = 3600;
+Re_crit   = 5e5;
+N_panels  = 200;
+ice_scale = 5.0;
+
+R_air   = 287.05;
+gamma   = 1.4;
+Pr      = 0.71;
+S_suth  = 110.4;
+mu_ref  = 1.716e-5;
+T_ref   = 273.15;
+
+rho_inf = p_inf / (R_air * T_inf);
+mu_inf  = mu_ref * (T_inf/T_ref)^1.5 * (T_ref + S_suth) / (T_inf + S_suth);
+cp_air  = gamma * R_air / (gamma - 1);
+k_air   = mu_inf * cp_air / Pr;
+
+rho_ice  = 917;
+cp_water = 4186;
+L_v      = 2.501e6;
+L_f      = 3.34e5;
+T_freeze = 273.15;
+R_v      = 461.5;
+psat     = @(T) 611.2 * exp(17.67*(T-273.15)./((T-273.15)+243.5));
+rho_v_inf = RH * psat(T_inf) / (R_v * T_inf);
+
+[h_mean, x_htc, alpha_x, x_trans] = compute_htc(V_inf, rho_inf, mu_inf, k_air, Pr, c_wing, Re_crit);
+
+[E_overall, beta_local, theta_impact] = beta_new(V_inf, R, rho_inf, mu_inf, d_drop);
+
+theta_panels = linspace(-pi/2, pi/2, N_panels);
+s_arc        = R * (theta_panels + pi/2);
+ds           = pi * R / (N_panels - 1);
+
+if ~isempty(theta_impact)
+    th_sym  = [-flipud(theta_impact(:)); theta_impact(:)];
+    bet_sym = [ flipud(beta_local(:));   beta_local(:)];
+    [th_sym, iu] = unique(th_sym);
+    bet_sym      = bet_sym(iu);
+    beta_panels  = max(0, interp1(th_sym, bet_sym, theta_panels, 'linear', 'extrap'));
+else
+    beta_panels = E_overall * ones(1, N_panels);
+end
+
+h_cyl = zeros(1, N_panels);
+for k = 1:N_panels
+    s_k = s_arc(k);
+    s_stag = pi/2 * R;       
+    s_from_stag = abs(s_k - s_stag) + 1e-6; 
+
+    V_loc = 2 * V_inf * abs(sin(theta_panels(k))) + 1e-6;
+
+    Re_s = rho_inf * V_loc * s_from_stag / mu_inf;
+
+    if Re_s < Re_crit
+        % Laminar 
+        Nu_s = 0.332 * Re_s^0.5 * Pr^(1/3);
+    else
+        % Turbulent 
+        Nu_s = 0.0296 * Re_s^0.8 * Pr^0.43;
+    end
+    h_cyl(k) = Nu_s * k_air / s_from_stag;
+end
+
+T_skin    = zeros(1, N_panels);
+mdot_ice  = zeros(1, N_panels);
+n_freeze  = zeros(1, N_panels);
+ice_type  = zeros(1, N_panels);    % 0=none  1=rime  2=glaze
+
+mdot_in   = 0;
+T_in_prev = T_freeze;
+
+for k = 1:N_panels
+    mdot_imp   = LWC * V_inf * beta_panels(k) * ds;
+    mdot_avail = mdot_imp + mdot_in;
+    h_k        = h_cyl(k);
+
+    if mdot_avail < eps
+        T_skin(k)  = T_inf;
+        mdot_in    = 0;
+        T_in_prev  = T_freeze;
+        continue;
+    end
+
+    hm       = h_k / (rho_inf * cp_air);
+    rho_vs   = psat(T_freeze) / (R_v * T_freeze);
+    mdot_ev  = max(0, hm * (rho_vs - rho_v_inf) * ds);
+
+    Q_conv = h_k   * ds * (T_freeze - T_inf);
+    Q_imp  = mdot_imp * cp_water * (T_freeze - T_inf);
+    Q_rb   = mdot_in  * cp_water * (T_freeze - T_in_prev);
+    Q_evap = mdot_ev  * L_v;
+
+    n = (Q_conv + Q_imp + Q_rb + Q_evap) / (max(mdot_avail, eps) * L_f);
+    n_freeze(k) = n;
+
+    if n >= 1
+        ice_type(k)  = 1;
+        T_skin(k)    = T_freeze;
+        mdot_ice(k)  = max(0, mdot_avail - mdot_ev);
+        mdot_out     = 0;
+    elseif n > 0
+        ice_type(k)  = 2;
+        T_skin(k)    = T_freeze;
+        mdot_ice(k)  = n * mdot_avail;
+        mdot_out     = max(0, (1 - n) * mdot_avail - mdot_ev);
+    else
+        ice_type(k)  = 0;
+        T_skin(k)    = T_inf;
+        mdot_ice(k)  = 0;
+        mdot_out     = max(0, mdot_avail - mdot_ev);
+    end
+
+    mdot_in   = mdot_out;
+    T_in_prev = T_freeze;
+end
+
+ice_thick = (mdot_ice / rho_ice) * t_exp;
+total_ice = trapz(s_arc, mdot_ice) * 1e3;
+
+n_rime  = sum(ice_type == 1);
+n_glaze = sum(ice_type == 2);
+
+fprintf('HTC       max=%.1f  min=%.1f  mean=%.1f W/m2K   transition x=%.3f m (%.1f%% chord)\n', max(alpha_x), min(alpha_x), h_mean, x_trans, x_trans/c_wing*100);
+fprintf('Catching  d=%.0f um   E=%.4f (%.1f%%)\n', d_drop*1e6, E_overall, E_overall*100);
+fprintf('Ice       total=%.4f g/(m.s)   max thickness=%.2f mm after %.0f min\n', total_ice, max(ice_thick)*1e3, t_exp/60);
+fprintf('Ice type  rime panels=%d   glaze panels=%d   (of %d total)\n', n_rime, n_glaze, N_panels);
+
+figure('Name', 'HTC', 'Position', [50 570 650 370]);
+plot(x_htc, alpha_x, 'b-', 'LineWidth', 1.8);
+hold on;
+xline(x_trans, 'r--', 'LineWidth', 1.4, 'Label', sprintf('x_{tr}=%.2f m', x_trans), 'LabelVerticalAlignment', 'bottom');
+yline(h_mean, 'k:', 'LineWidth', 1.4, 'Label', sprintf('\\bar{h}=%.0f W/m^2K', h_mean), 'LabelHorizontalAlignment', 'left');
+xlabel('x  [m]'); ylabel('\alpha  [W/m^2K]');
+title('Heat Transfer Coefficient along Wing Chord'); grid on; box on;
+
+figure('Name', 'Catching Efficiency', 'Position', [50 100 900 420]);
+ang = linspace(0, 2*pi, 300);
+
+subplot(1,2,1);
+plot((pi - theta_impact)*180/pi, abs(beta_local), 'b-', 'LineWidth', 2);
+xlabel('\theta from stagnation [deg]'); ylabel('\beta [-]');
+title('Local Catching Efficiency  \beta(\theta)');
+grid on; box on;
+
+subplot(1,2,2); hold on;
+fill(0.5*cos(ang), 0.5*sin(ang), [0.90 0.90 0.90], 'EdgeColor', 'k', 'LineWidth', 1.5);
+scatter(0.5*cos(theta_impact),  0.5*sin(theta_impact), 25, [0 0.45 0.74], 'filled');
+scatter(0.5*cos(theta_impact), -0.5*sin(theta_impact), 25, [0 0.45 0.74], 'filled');
+axis equal; xlim([-0.7 0.7]); ylim([-0.7 0.7]);
+xlabel('x/c'); ylabel('y/c'); title('Impact Locations');
+grid on; box on;
+
+sgtitle(sprintf('Catching Efficiency   d = %.0f \\mum   V_{\\infty} = %.0f m/s   E = %.2f', d_drop*1e6, V_inf, E_overall), 'FontWeight', 'bold');
+
+figure('Name', 'Beta distribution', 'Position', [50 100 600 320]);
+plot(theta_panels*180/pi, beta_panels, 'b-', 'LineWidth', 1.8);
+xlabel('\theta [deg]  (-90 = bottom, 0 = stagnation, +90 = top)');
+ylabel('\beta [-]');
+title('Beta interpolated onto panel grid  (should peak at 0 deg)');
+grid on; box on;
+
+figure('Name', 'Ice Accretion', 'Position', [730 100 680 610]);
+hold on; axis equal;
+
+r_ice    = R + ice_thick * ice_scale;
+x_ice    = r_ice .* cos(theta_panels);
+y_ice    = r_ice .* sin(theta_panels);
+x_ice_cl = [R*cos(theta_panels(1)), x_ice, R*cos(theta_panels(end))];
+y_ice_cl = [R*sin(theta_panels(1)), y_ice, R*sin(theta_panels(end))];
+t_norm   = ice_thick / (max(ice_thick) + eps);
+
+fill(x_ice_cl, y_ice_cl, [0.72 0.88 1.0], ...
+     'EdgeColor', [0.2 0.45 0.75], 'LineWidth', 1.2, 'FaceAlpha', 0.85);
+fill(R*cos(linspace(0, 2*pi, 400)), R*sin(linspace(0, 2*pi, 400)), ...
+     [0.88 0.88 0.90], 'EdgeColor', [0.1 0.1 0.1], 'LineWidth', 1.5);
+
+scatter(x_ice,  y_ice,  40, t_norm, 'filled', 'MarkerEdgeColor', 'none');
+scatter(x_ice, -y_ice,  40, t_norm, 'filled', 'MarkerEdgeColor', 'none');
+
+clim([0 1]);
+plot(R*cos(-alpha_aoa), R*sin(-alpha_aoa), 'r+', 'MarkerSize', 10, 'LineWidth', 2);
+
+colormap(flipud(winter));
+cb = colorbar('southoutside');
+cb.Label.String = 'Relative ice thickness  (1 = max)';
+
+if n_glaze > 0
+    ice_label = sprintf('%d rime / %d glaze panels', n_rime, n_glaze);
+else
+    ice_label = sprintf('Rime ice  (%d panels)', n_rime);
+end
+xlabel('x  [m]'); ylabel('y  [m]');
+title({sprintf('Ice Accretion   t_{exp} = %.0f min   T_{\\infty} = %.0f\\circC   LWC = %.1f g/m^3', ...
+    t_exp/60, T_inf-273.15, LWC*1e3), ice_label});
+xlim([-R*3.2, R*2.0]); ylim([-R*1.8, R*1.8]);
+legend({'Ice layer', 'Cylinder', 'Thickness (colormap)', '', 'Stagnation'}, ...
+       'Location', 'southeast', 'FontSize', 9);
+box on; grid on;
+
+
+x_prot_end = 0.15 * c_wing;             
+x_imp_end  = pi * R;                    
+T_s_min    = 275.15;                    
+
+x_fp      = x_htc;
+h_fp      = alpha_x;
+protected = x_fp <= x_prot_end;
+x_fp      = x_fp(protected);
+h_fp      = h_fp(protected);
+N_fp      = length(x_fp);
+
+
+in_impingement = x_fp <= x_imp_end;
+
+
+dist_cyl = abs(theta_panels) * R;
+[dist_unique, ~, ic] = unique(dist_cyl);
+beta_unique = accumarray(ic(:), beta_panels(:), [], @mean)';
+
+beta_fp = zeros(1, N_fp);
+beta_fp(in_impingement) = max(0, interp1(dist_unique, beta_unique, x_fp(in_impingement), 'linear', 'extrap'));
+m_imp = beta_fp .* LWC .* V_inf; 
+M_inf      = V_inf / sqrt(gamma * R_air * T_inf);
+r_rec      = 0.9;
+T_r        = T_inf * (1 + r_rec * (gamma-1)/2 * M_inf^2);
+T_water_in = T_inf; 
+T_s_FE = zeros(1, N_fp);
+for k = 1:N_fp
+    T_s_FE(k) = bisect_Ts(m_imp(k), h_fp(k), p_inf, R_air, T_inf, ...
+                           cp_air, psat, R_v, 273.16, 373.15);
+end
+
+q_dot_FE = zeros(1, N_fp);
+q_dot_FE(in_impingement) = m_imp(in_impingement) .* cp_water .* (T_s_FE(in_impingement) - T_water_in) + m_imp(in_impingement) .* L_v + h_fp(in_impingement) .* (T_s_FE(in_impingement) - T_r);
+q_dot_FE(~in_impingement) = h_fp(~in_impingement) .* (T_s_min - T_r);
+
+total_power_FE = trapz(x_fp, q_dot_FE); 
+
+%b
+f_ev = 0.05;                               % evaporation fraction [-]
+
+T_s_RW = zeros(1, N_fp);
+for k = 1:N_fp
+    T_s_RW(k) = bisect_Ts(f_ev * m_imp(k), h_fp(k), p_inf, R_air, T_inf, cp_air, psat, R_v, 273.16, 373.15);
+end
+
+
+q_dot_RW = zeros(1, N_fp);
+q_dot_RW(in_impingement) = h_fp(in_impingement)  .* (T_s_RW(in_impingement) - T_inf) + m_imp(in_impingement) .* (cp_water .* (T_s_RW(in_impingement) - T_inf) + f_ev * L_v);
+q_dot_RW(~in_impingement) = h_fp(~in_impingement) .* (T_s_min - T_r);
+
+total_power_RW = trapz(x_fp, q_dot_RW); 
+
+%wa
+
+ice_type_fp = interp1(s_arc, double(ice_type), x_fp, 'nearest', 'extrap');
+
+
+q_dot_WA = zeros(1, N_fp);
+q_dot_WA(ice_type_fp == 1) = q_dot_FE(ice_type_fp == 1);   % rime
+q_dot_WA(ice_type_fp == 2) = q_dot_RW(ice_type_fp == 2);   % glaze
+q_dot_WA(ice_type_fp == 0) = q_dot_RW(ice_type_fp == 0);   % no ice 
+
+
+q_dot_WA(~in_impingement) = h_fp(~in_impingement) .* (T_s_min - T_r);
+
+total_power_WA = trapz(x_fp, q_dot_WA);
+n_imp   = sum(in_impingement);
+n_rime_fp  = sum(ice_type_fp(in_impingement) == 1);
+n_glaze_fp = sum(ice_type_fp(in_impingement) == 2);
+
+
+
+fprintf('\nFully Evaporative:\n');
+
+fprintf('    q_dot max    = %.1f W/m^2\n',  max(q_dot_FE));
+fprintf('    q_dot mean   = %.1f W/m^2\n',  mean(q_dot_FE));
+fprintf('    Total power  = %.1f W/m span\n', total_power_FE);
+fprintf('\nRunning Wet (f_ev=%.2f):\n', f_ev);
+
+fprintf('    q_dot max    = %.1f W/m^2\n',  max(q_dot_RW));
+fprintf('    q_dot mean   = %.1f W/m^2\n',  mean(q_dot_RW));
+fprintf('    Total power  = %.1f W/m span\n', total_power_RW);
+fprintf('\nWeighted Average');
+fprintf('    Rime panels  = %d / %d  (%.0f%%)\n', n_rime_fp,  n_imp, 100*n_rime_fp/n_imp);
+fprintf('    Glaze panels = %d / %d  (%.0f%%)\n', n_glaze_fp, n_imp, 100*n_glaze_fp/n_imp);
+fprintf('    q_dot max    = %.1f W/m^2\n',  max(q_dot_WA));
+fprintf('    q_dot mean   = %.1f W/m^2\n',  mean(q_dot_WA));
+fprintf('    Total power  = %.1f W/m span\n', total_power_WA);
+
+figure('Name', 'Task 3.3 Heat Flux Comparison', 'Position', [50 50 750 500]);
+
+subplot(2,1,1);
+plot(x_fp, q_dot_FE, 'r-',  'LineWidth', 2.0); hold on;
+plot(x_fp, q_dot_RW, 'b--', 'LineWidth', 2.0);
+plot(x_fp, q_dot_WA, 'g-',  'LineWidth', 1.5);
+xline(pi*R, 'k:', 'LineWidth', 1.2, 'Label', 'imp. zone end');
+legend('FE - Fully Evaporative', 'RW - Running Wet', 'WA - Weighted Avg', 'Location', 'northeast');
+xlabel('Chordwise position x  [m]');
+ylabel('q_{dot}  [W/m^2]');
+title('Required Heat Flux — FE vs RW vs Weighted Average');
+grid on; box on;
+
+subplot(2,1,2);
+plot(x_fp, T_s_FE - 273.15, 'r-',  'LineWidth', 2.0); hold on;
+plot(x_fp, T_s_RW - 273.15, 'b--', 'LineWidth', 2.0);
+yline(0, 'k:', 'LineWidth', 1.2, 'Label', '0 degC');
+legend('T_s Fully Evaporative', 'T_s Running Wet', 'Location', 'northeast');
+xlabel('Chordwise position x  [m]');
+ylabel('T_s  [deg C]');
+title('Surface Temperature — FE vs RW');
+grid on; box on;
+
+sgtitle(sprintf('Task 3.3  |  V=%.0f m/s,  T=%.1f C,  LWC=%.1f g/m^3,  E=%.2f', ...
+    V_inf, T_inf-273.15, LWC*1e3, E_overall), 'FontWeight', 'bold');
+
+figure('Name', 'Task 3.3 Color Maps', 'Position', [820 50 750 600]);
+
+subplot(3,1,1);
+scatter(x_fp, q_dot_FE, 35, q_dot_FE, 'filled');
+colormap(hot); colorbar;
+xlabel('x  [m]'); ylabel('q_{dot}  [W/m^2]');
+title(sprintf('Fully Evaporative — total %.0f W/m span', total_power_FE));
+grid on; box on;
+
+subplot(3,1,2);
+scatter(x_fp, q_dot_RW, 35, q_dot_RW, 'filled');
+colormap(hot); colorbar;
+xlabel('x  [m]'); ylabel('q_{dot}  [W/m^2]');
+title(sprintf('Running Wet — total %.0f W/m span', total_power_RW));
+grid on; box on;
+
+subplot(3,1,3);
+scatter(x_fp, q_dot_WA, 35, q_dot_WA, 'filled');
+colormap(hot); colorbar;
+xlabel('x  [m]'); ylabel('q_{dot}  [W/m^2]');
+title(sprintf('Weighted Average (%.0f%% rime / %.0f%% glaze) — total %.0f W/m span', ...
+    100*n_rime_fp/n_imp, 100*n_glaze_fp/n_imp, total_power_WA));
+grid on; box on;
+
+sgtitle(sprintf('Task 3.3 Color Maps  |  FE=%.0f  RW=%.0f  WA=%.0f  W/m span', ...
+    total_power_FE, total_power_RW, total_power_WA), 'FontWeight', 'bold');
+
+
+function [h_mean, x_vec, alpha_x, x_trans] = compute_htc(U_inf, rho, mu, lambda, Pr, c, Re_crit)
+    N      = 1000;
+    x_vec  = linspace(0.001, c, N);
+    Re_x   = rho * U_inf * x_vec / mu;
+    Nu_x   = zeros(1, N);
+    for i = 1:N
+        if Re_x(i) < Re_crit
+            Nu_x(i) = 0.332  * Re_x(i)^0.5 * Pr^(1/3);
+        else
+            Nu_x(i) = 0.0296 * Re_x(i)^0.8 * Pr^0.43;
+        end
+    end
+    alpha_x = Nu_x .* lambda ./ x_vec;
+    h_mean  = mean(alpha_x);
+    x_trans = Re_crit * mu / (rho * U_inf);
+end
+
+% -----------------------------------------------------------------------
+%  bisect_Ts  —  find surface temperature T_s from evaporation balance
+%
+%  Solves:  m_target = h_m(T_s) * [rho_vsat(T_s) - rho_vsat(T_inf)]
+%
+%  where  h_m = hk / (rho_air_film * cp_air)
+%         rho_air_film evaluated at film temperature (T_s+T_inf)/2
+%
+% -----------------------------------------------------------------------
+function Ts = bisect_Ts(m_target, hk, p_inf, R_air, T_inf, cp_air, psat, R_v, Ta0, Tb0)
+    if m_target < 1e-12
+        Ts = T_inf;
+        return;
+    end
+    f   = @(T) m_target ...
+              - (hk / ((p_inf/(R_air*(T+T_inf)/2)) * cp_air)) ...
+              * (psat(T)/(R_v*T) - psat(T_inf)/(R_v*T_inf));
+    Ta  = Ta0;  Tb = Tb0;
+    fTa = f(Ta); fTb = f(Tb);
+    if fTa * fTb > 0
+        if abs(fTa) < abs(fTb);  Ts = Ta;
+        else;                     Ts = Tb;
+        end
+        return;
+    end
+    for iter = 1:80
+        Tm = (Ta + Tb) / 2;
+        if f(Tm) > 0;  Ta = Tm;   % f>0: supply > capacity, need higher T
+        else;          Tb = Tm;   % f<0: supply < capacity, need lower T
+        end
+        if (Tb - Ta) < 1e-4;  break;  end
+    end
+    Ts = (Ta + Tb) / 2;
+end
